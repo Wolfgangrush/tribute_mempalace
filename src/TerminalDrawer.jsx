@@ -3,6 +3,7 @@ import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import { WebLinksAddon } from 'xterm-addon-web-links';
 import 'xterm/css/xterm.css';
+import { createTerminalWriteBuffer } from './helpers.mjs';
 
 let nextTermId = 1000;
 
@@ -22,7 +23,24 @@ export default function TerminalDrawer({ visible }) {
   const fitRef = useRef(null);
   const termIdRef = useRef(null);
   const initialized = useRef(false);
+  const writeBufferRef = useRef(null);
+  if (!writeBufferRef.current) {
+    writeBufferRef.current = createTerminalWriteBuffer();
+  }
   const [cwd, setCwd] = useState('');
+
+  // Always listen for external write requests so commands sent while opening the drawer are buffered
+  useEffect(() => {
+    function onExternalWrite(e) {
+      const text = e.detail;
+      if (!text) return;
+      writeBufferRef.current.enqueueOrWrite(text, (id, data) => {
+        window.mempalace.terminal.write(id, data);
+      });
+    }
+    window.addEventListener('mempalace:terminal:write', onExternalWrite);
+    return () => window.removeEventListener('mempalace:terminal:write', onExternalWrite);
+  }, []);
 
   useEffect(() => {
     if (!visible || initialized.current || !containerRef.current) return;
@@ -90,8 +108,12 @@ export default function TerminalDrawer({ visible }) {
       })
       .then((res) => {
         if (!res.ok) {
+          writeBufferRef.current.reset();
           term.write(`\r\n\x1b[31m[failed to start shell: ${res.error}]\x1b[0m\r\n`);
         } else {
+          writeBufferRef.current.markReady(termId, (id, data) => {
+            window.mempalace.terminal.write(id, data);
+          });
           term.focus();
         }
       });
@@ -99,15 +121,6 @@ export default function TerminalDrawer({ visible }) {
     term.onData((data) => {
       window.mempalace.terminal.write(termId, data);
     });
-
-    // Listen for external write requests (e.g. Settings → "Login with Claude")
-    function onExternalWrite(e) {
-      const text = e.detail;
-      if (text && termIdRef.current) {
-        window.mempalace.terminal.write(termIdRef.current, text);
-      }
-    }
-    window.addEventListener('mempalace:terminal:write', onExternalWrite);
 
     const onResize = () => {
       try {
@@ -123,7 +136,7 @@ export default function TerminalDrawer({ visible }) {
 
     return () => {
       ro.disconnect();
-      window.removeEventListener('mempalace:terminal:write', onExternalWrite);
+      writeBufferRef.current.reset();
       try { window.mempalace.terminal.kill(termId); } catch {}
       try { term.dispose(); } catch {}
       termRef.current = null;

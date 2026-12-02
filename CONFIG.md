@@ -50,7 +50,7 @@ Six providers supported, all stored encrypted. Auto-injected as env vars in ever
 | Cmd+E | Compose email (uses active panel content) |
 | Cmd+, | Open email settings |
 | Cmd+1..9 | Switch to panel N |
-| Cmd+W | Close active panel (skips pinned) |
+| Cmd+Shift+W | Close active panel (skips pinned) |
 | Cmd+Enter | Send chat message |
 
 ## Email — Phase 2 directives
@@ -62,7 +62,7 @@ Reply to any panel email with one of these on the first line (no quotes):
 | `done` / `complete` / `completed` / `finish` | Move drawer pending → completed, add COMPLETED date |
 | `refresh` / `update` / `regenerate` / `sync` | Re-pull current state, write diary summary |
 | `snooze 2d` (or `1w`, `3h`, etc) | Add SNOOZED.UNTIL stamp to drawer |
-| `delete` | Remove drawer (only used if duplicate/ghost) |
+| `delete confirm` / `yes delete` | Remove drawer (only used if duplicate/ghost; plain `delete` sends a confirmation email) |
 
 Parser is case-insensitive. First non-quoted, non-`On X wrote:` line is checked.
 

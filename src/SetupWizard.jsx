@@ -15,6 +15,7 @@ export default function SetupWizard({ onDone }) {
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState('');
   const progressUnsub = useRef(null);
+  const installAttemptRef = useRef(0);
 
   useEffect(() => {
     window.mempalace.config.defaultPalacePath().then((p) => {
@@ -57,21 +58,24 @@ export default function SetupWizard({ onDone }) {
       setError('Pick a folder first.');
       return;
     }
+    const attemptId = ++installAttemptRef.current;
     setInstalling(true);
     setProgress([]);
     setError('');
     setStep('installing');
     const res = await window.mempalace.config.installMemPalace(chosenPath);
+    if (attemptId !== installAttemptRef.current) return;
     setInstalling(false);
     if (res.ok) {
       setStep('done');
-    } else {
+    } else if (!res.aborted) {
       setError(res.error || 'Install failed');
       setStep('create-new');
     }
   }
 
   async function abortInstall() {
+    installAttemptRef.current += 1;
     await window.mempalace.config.abortInstall();
     setInstalling(false);
     setError('Install cancelled');

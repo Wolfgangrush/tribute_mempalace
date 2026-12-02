@@ -67,6 +67,7 @@ export function EmailSettings({ onClose, onSaved }) {
     setUser('');
     setPassword('');
     setHasCreds(false);
+    setPhase2On(false);
     setStatus('Credentials cleared.');
   }
 
@@ -126,7 +127,7 @@ export function EmailSettings({ onClose, onSaved }) {
               </div>
               <p className="modal-hint" style={{ marginTop: 0, marginBottom: 12 }}>
                 Reply to a panel email with <code>done</code>, <code>refresh</code>, <code>snooze 2d</code>, or
-                {' '}<code>delete</code> on the first line. App polls inbox every 5 min while running, parses
+                {' '}<code>delete confirm</code> / <code>yes delete</code> on the first line. App polls inbox every 5 min while running, parses
                 directive, mutates palace via <code>claude</code> CLI, sends confirmation back.
               </p>
               <div className="modal-actions" style={{ marginTop: 0 }}>

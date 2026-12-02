@@ -5,6 +5,21 @@ import TerminalDrawer from './TerminalDrawer.jsx';
 import { EmailSettings, EmailCompose } from './EmailDialogs.jsx';
 import SetupWizard from './SetupWizard.jsx';
 import AppSettings from './AppSettings.jsx';
+import {
+  MAX_DROP_BYTES,
+  looksRich,
+  extractPanelIdentity,
+  upsertPanel,
+  arrayBufferToBase64,
+  registerTaskDispatch,
+  applySubagentTaskStarted,
+  applySubagentTaskProgress,
+  applySubagentTaskUpdated,
+  applySubagentToolResult,
+  formatAuthBadge,
+} from './helpers.mjs';
+
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0';
 
 /* ===================== HELPERS ===================== */
 
@@ -13,45 +28,6 @@ function extractContentBlocks(msg) {
   const content = msg?.message?.content;
   if (Array.isArray(content)) return content;
   return [];
-}
-
-function looksRich(text) {
-  if (!text) return false;
-  if (text.length > 180) return true;
-  if (/^#{1,6}\s/m.test(text)) return true;
-  if (/^\|.+\|/m.test(text)) return true;
-  if (/^[-*]\s/m.test(text) && text.split('\n').length > 4) return true;
-  return false;
-}
-
-function extractPanelIdentity(content) {
-  const directive = content.match(/<!--\s*(?:canvas|panel):([\w\s-]+)\s*-->/i);
-  if (directive) {
-    const k = directive[1].trim().toLowerCase();
-    return { key: k, title: titleCase(k.replace(/-/g, ' ')) };
-  }
-  const h1 = content.match(/^#\s+(.+?)\s*$/m);
-  if (h1) return { key: normalizeKey(stripEmojis(h1[1])), title: truncate(h1[1], 38) };
-  const h2 = content.match(/^##\s+(.+?)\s*$/m);
-  if (h2) return { key: normalizeKey(stripEmojis(h2[1])), title: truncate(h2[1], 38) };
-  const h3 = content.match(/^###\s+(.+?)\s*$/m);
-  if (h3) return { key: normalizeKey(stripEmojis(h3[1])), title: truncate(h3[1], 38) };
-  const firstLine = content.split('\n').map((l) => l.trim()).filter(Boolean)[0] || 'Untitled';
-  const cleaned = firstLine.replace(/^[#*\->_\s]+/, '');
-  return { key: normalizeKey(cleaned), title: truncate(cleaned, 38) };
-}
-
-function normalizeKey(str) {
-  return stripEmojis(str).toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-').slice(0, 60);
-}
-function stripEmojis(str) {
-  return String(str).replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}]/gu, '').trim();
-}
-function titleCase(str) {
-  return str.replace(/\b\w/g, (c) => c.toUpperCase());
-}
-function truncate(str, n) {
-  return str.length > n ? str.slice(0, n - 1) + '…' : str;
 }
 
 function briefSummaryOfInput(tool, input) {
@@ -190,16 +166,33 @@ export default function App() {
   const [showWizard, setShowWizard] = useState(false);
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [configLoaded, setConfigLoaded] = useState(false);
+  const [authBadge, setAuthBadge] = useState('🟡 Claude CLI · checking…');
   const cancelRef = useRef(null);
   const scrollRef = useRef(null);
   const canvasScrollRef = useRef(null);
+  const panelsRef = useRef(panels);
+  const subagentsRef = useRef({});
+  const taskToToolUseRef = useRef({});
+  const pendingTaskIdsRef = useRef([]);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const [cliStatus, apiKeys] = await Promise.all([
+        window.mempalace.claudeCli.status(),
+        window.mempalace.apiKeys.get(),
+      ]);
+      setAuthBadge(formatAuthBadge(cliStatus, apiKeys));
+    } catch {
+      setAuthBadge('🟡 Claude CLI · unknown');
+    }
+  }, []);
 
   const activePanel = useMemo(
     () => panels.find((p) => p.id === activePanelId) || null,
     [panels, activePanelId]
   );
 
-  // First-run wizard check
+  // First-run wizard check + auth badge
   useEffect(() => {
     window.mempalace.config.get().then((cfg) => {
       if (!cfg.setupComplete) {
@@ -207,7 +200,14 @@ export default function App() {
       }
       setConfigLoaded(true);
     });
-  }, []);
+    refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  useEffect(() => {
+    if (!appSettingsOpen && !showWizard) {
+      refreshAuthStatus();
+    }
+  }, [appSettingsOpen, showWizard, refreshAuthStatus]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -223,6 +223,7 @@ export default function App() {
 
   // Persist panels to localStorage on any change
   useEffect(() => {
+    panelsRef.current = panels;
     savePanelsToStorage(panels);
   }, [panels]);
 
@@ -234,50 +235,34 @@ export default function App() {
   }, [activePanelId]);
 
   function createOrUpdatePanel(content) {
-    const { key, title } = extractPanelIdentity(content);
-    let assignedId = null;
-    setPanels((prev) => {
-      const existing = prev.find((p) => p.key === key);
-      if (existing) {
-        assignedId = existing.id;
-        return prev.map((p) =>
-          p.id === existing.id ? { ...p, content, updatedAt: new Date(), title } : p
-        );
-      }
-      const newPanel = {
-        id: newId(),
-        key,
-        title,
-        content,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        pinned: false,
-      };
-      assignedId = newPanel.id;
-      return [...prev, newPanel];
-    });
-    setTimeout(() => {
-      if (assignedId) setActivePanelId(assignedId);
-    }, 0);
+    const { assignedId, panels: nextPanels } = upsertPanel(panelsRef.current, content, newId);
+    panelsRef.current = nextPanels;
+    setPanels(nextPanels);
+    setActivePanelId(assignedId);
     return assignedId;
   }
 
   function closePanel(id) {
-    setPanels((prev) => prev.filter((p) => p.id !== id));
+    const remaining = panelsRef.current.filter((p) => p.id !== id);
+    panelsRef.current = remaining;
+    setPanels(remaining);
     setActivePanelId((curr) => {
       if (curr !== id) return curr;
-      const remaining = panels.filter((p) => p.id !== id);
       return remaining.length ? remaining[remaining.length - 1].id : null;
     });
   }
 
   function togglePin(id) {
-    setPanels((prev) => prev.map((p) => (p.id === id ? { ...p, pinned: !p.pinned } : p)));
+    const next = panelsRef.current.map((p) => (p.id === id ? { ...p, pinned: !p.pinned } : p));
+    panelsRef.current = next;
+    setPanels(next);
   }
 
   function clearAllUnpinned() {
-    setPanels((prev) => prev.filter((p) => p.pinned));
-    setActivePanelId(null);
+    const remaining = panelsRef.current.filter((p) => p.pinned);
+    panelsRef.current = remaining;
+    setPanels(remaining);
+    setActivePanelId((curr) => (remaining.some((p) => p.id === curr) ? curr : (remaining[0]?.id || null)));
   }
 
   const handleSdkMessage = useCallback((msg) => {
@@ -305,42 +290,30 @@ export default function App() {
       }
       // M3 — Subagent dispatch tracking
       if (sub === 'task_started') {
-        const task_id = msg.task_id;
-        setSubagents((prev) => ({
-          ...prev,
-          [task_id]: {
-            id: task_id,
-            type: msg.task_type || 'agent',
-            description: msg.description || '',
-            status: 'running',
-            progress: '',
-          },
-        }));
+        const next = applySubagentTaskStarted(subagentsRef.current, taskToToolUseRef.current, pendingTaskIdsRef.current, msg);
+        subagentsRef.current = next;
+        setSubagents(next);
         setItems((prev) => [
           ...prev,
-          { role: 'subagent', task_id, phase: 'started', type: msg.task_type, description: msg.description },
+          { role: 'subagent', task_id: msg.task_id, phase: 'started', type: msg.task_type, description: msg.description },
         ]);
         return;
       }
       if (sub === 'task_progress') {
-        const task_id = msg.task_id;
-        setSubagents((prev) => ({
-          ...prev,
-          [task_id]: { ...(prev[task_id] || {}), id: task_id, progress: msg.description || '' },
-        }));
+        const next = applySubagentTaskProgress(subagentsRef.current, taskToToolUseRef.current, msg);
+        subagentsRef.current = next;
+        setSubagents(next);
         // also append a progress note in chat
         setItems((prev) => [
           ...prev,
-          { role: 'subagent', task_id, phase: 'progress', description: msg.description },
+          { role: 'subagent', task_id: msg.task_id, phase: 'progress', description: msg.description },
         ]);
         return;
       }
       if (sub === 'task_updated') {
-        const task_id = msg.task_id;
-        setSubagents((prev) => ({
-          ...prev,
-          [task_id]: { ...(prev[task_id] || { id: task_id }), ...msg },
-        }));
+        const next = applySubagentTaskUpdated(subagentsRef.current, taskToToolUseRef.current, msg);
+        subagentsRef.current = next;
+        setSubagents(next);
         return;
       }
       return;
@@ -364,6 +337,7 @@ export default function App() {
     if (type === 'assistant') {
       const blocks = extractContentBlocks(msg);
       const newItems = [];
+      const dispatchedTasks = [];
       let fullText = '';
       for (const b of blocks) {
         if (b.type === 'text') {
@@ -372,11 +346,17 @@ export default function App() {
         } else if (b.type === 'tool_use') {
           // Special-case the Task tool — it's a subagent dispatch
           if (b.name === 'Task' && b.input?.subagent_type) {
+            const desc = b.input.description || b.input.prompt?.slice(0, 120) || '';
+            dispatchedTasks.push({
+              tool_use_id: b.id,
+              subagent_type: b.input.subagent_type,
+              description: desc,
+            });
             newItems.push({
               role: 'task_dispatch',
               tool: 'Task',
               subagent_type: b.input.subagent_type,
-              description: b.input.description || b.input.prompt?.slice(0, 120) || '',
+              description: desc,
               tool_use_id: b.id,
             });
           } else {
@@ -390,6 +370,15 @@ export default function App() {
         } else if (b.type === 'thinking') {
           newItems.push({ role: 'thinking', text: b.thinking || '' });
         }
+      }
+
+      if (dispatchedTasks.length) {
+        let next = subagentsRef.current;
+        for (const dt of dispatchedTasks) {
+          next = registerTaskDispatch(next, taskToToolUseRef.current, pendingTaskIdsRef.current, dt);
+        }
+        subagentsRef.current = next;
+        setSubagents(next);
       }
 
       if (fullText && looksRich(fullText)) {
@@ -417,8 +406,10 @@ export default function App() {
     if (type === 'user') {
       const blocks = extractContentBlocks(msg);
       const newItems = [];
+      const completedTools = [];
       for (const b of blocks) {
         if (b.type === 'tool_result') {
+          completedTools.push({ tool_use_id: b.tool_use_id, is_error: !!b.is_error });
           let preview = '';
           if (typeof b.content === 'string') preview = b.content;
           else if (Array.isArray(b.content)) {
@@ -433,6 +424,14 @@ export default function App() {
           });
         }
       }
+      if (completedTools.length) {
+        let next = subagentsRef.current;
+        for (const ct of completedTools) {
+          next = applySubagentToolResult(next, pendingTaskIdsRef.current, ct.tool_use_id, ct.is_error);
+        }
+        subagentsRef.current = next;
+        setSubagents(next);
+      }
       if (newItems.length) setItems((prev) => [...prev, ...newItems]);
       return;
     }
@@ -446,7 +445,7 @@ export default function App() {
       setStatusLine(summary);
       return;
     }
-  }, [panels]);
+  }, []);
 
   function sendRaw(text) {
     if (!text.trim() || streaming) return;
@@ -514,8 +513,6 @@ export default function App() {
   function onDragLeave(e) {
     if (e.currentTarget === e.target) setDragOver(false);
   }
-  const MAX_DROP_BYTES = 50 * 1024 * 1024;  // 50 MB cap (matches main.cjs)
-
   async function onDrop(e) {
     e.preventDefault();
     setDragOver(false);
@@ -530,14 +527,7 @@ export default function App() {
           continue;
         }
         const arrayBuf = await file.arrayBuffer();
-        // Use chunked base64 to avoid call-stack overflow on large files
-        const u8 = new Uint8Array(arrayBuf);
-        let binary = '';
-        const CHUNK = 0x8000;
-        for (let i = 0; i < u8.length; i += CHUNK) {
-          binary += String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK));
-        }
-        const base64 = btoa(binary);
+        const base64 = arrayBufferToBase64(arrayBuf);
         const result = await window.mempalace.saveDroppedFile(file.name, base64);
         if (result.ok) {
           setItems((prev) => [
@@ -637,16 +627,35 @@ export default function App() {
         if (it.type && it.type.startsWith('image/')) {
           const blob = it.getAsFile();
           if (!blob) continue;
-          const arrayBuf = await blob.arrayBuffer();
-          const base64 = btoa(String.fromCharCode(...new Uint8Array(arrayBuf)));
-          const result = await window.mempalace.saveScreenshot(base64);
-          if (result.ok) {
+          e.preventDefault();
+          try {
+            if (blob.size > MAX_DROP_BYTES) {
+              setItems((prev) => [
+                ...prev,
+                { role: 'error', text: `Screenshot is too large (${(blob.size / 1024 / 1024).toFixed(1)} MB). Max is 50 MB.` },
+              ]);
+              break;
+            }
+            const arrayBuf = await blob.arrayBuffer();
+            const base64 = arrayBufferToBase64(arrayBuf);
+            const result = await window.mempalace.saveScreenshot(base64);
+            if (result.ok) {
+              setItems((prev) => [
+                ...prev,
+                { role: 'system_note', text: `📷 Screenshot saved: \`${result.filename}\`` },
+              ]);
+            } else {
+              setItems((prev) => [
+                ...prev,
+                { role: 'error', text: `Failed to save screenshot: ${result.error}` },
+              ]);
+            }
+          } catch (err) {
             setItems((prev) => [
               ...prev,
-              { role: 'system_note', text: `📷 Screenshot saved: \`${result.filename}\`` },
+              { role: 'error', text: `Screenshot save error: ${String(err?.message || err)}` },
             ]);
           }
-          e.preventDefault();
           break;
         }
       }
@@ -674,7 +683,7 @@ export default function App() {
       )}
 
       <header className="titlebar">
-        <h1>📦 MemPalace <span className="version">v0.5 · terminal+email</span></h1>
+        <h1>📦 MemPalace <span className="version">v{APP_VERSION} · terminal+email</span></h1>
         <div className="titlebar-actions">
           <button
             className={`titlebar-btn ${terminalOpen ? 'active' : ''}`}
@@ -704,7 +713,7 @@ export default function App() {
           >
             📧
           </button>
-          <span className="status">🟢 Agent SDK · Pro Max · {statusLine}</span>
+          <span className="status">{authBadge} · {statusLine}</span>
         </div>
       </header>
 
@@ -924,13 +933,14 @@ function MessageItem({ item, subagents, onJumpToPanel }) {
   if (item.role === 'task_dispatch') {
     const sa = subagents[item.tool_use_id];
     const status = sa?.status || 'running';
+    const statusLabel = status === 'running' ? '⏳ working' : status === 'error' ? '⚠️ error' : '✓ done';
     return (
       <div className="msg msg-subagent">
         <span className="avatar">{agentEmoji(item.subagent_type)}</span>
         <div className="subagent-card">
           <div className="subagent-header">
             <span className="subagent-name">{item.subagent_type}</span>
-            <span className={`subagent-status ${status}`}>{status === 'running' ? '⏳ working' : '✓ done'}</span>
+            <span className={`subagent-status ${status}`}>{statusLabel}</span>
           </div>
           {item.description && <div className="subagent-desc">{item.description}</div>}
           {sa?.progress && <div className="subagent-progress">→ {sa.progress}</div>}

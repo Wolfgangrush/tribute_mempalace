@@ -64,7 +64,7 @@ The MemPalace Python package gives you a powerful CLI memory system. **MemPalace
 
 📥 **[Download the latest release →](https://github.com/Wolfgangrush/tribute_mempalace/releases/latest)**
 
-Latest: [`MemPalace-v0.7-arm64.zip`](https://github.com/Wolfgangrush/tribute_mempalace/releases/download/v0.7/MemPalace-v0.7-arm64.zip) · 164 MB · Apple Silicon (M1/M2/M3/M4)
+Latest: [`MemPalace-v0.1.0-arm64.zip`](https://github.com/Wolfgangrush/tribute_mempalace/releases/download/v0.1.0/MemPalace-v0.1.0-arm64.zip) · 164 MB · Apple Silicon (M1/M2/M3/M4)
 
 **Install in 30 seconds:**
 
@@ -90,7 +90,7 @@ First launch shows the **welcome wizard** — see [Quick start](#-quick-start-5-
 ```bash
 # 1. Clone the repo
 git clone https://github.com/Wolfgangrush/tribute_mempalace.git
-cd mempalace-app
+cd tribute_mempalace
 
 # 2. Install dependencies (Node 18+ required)
 npm install
@@ -259,7 +259,8 @@ mempalace-app/
 │   └── AppSettings.jsx            Palace path · Auth · Per-provider keys · Reset
 │
 ├── build/
-│   ├── icon.svg                   Source SVG (palace floor plan)
+│   ├── icon-src/
+│   │   └── icon.svg               Source SVG (palace floor plan)
 │   └── icon.icns                  macOS app icon (generated via iconutil)
 │
 ├── index.html                     Vite entry (CSP headers)
@@ -296,7 +297,7 @@ mempalace-app/
 ├── api-keys.bin                Per-provider keys, encrypted via macOS Keychain (safeStorage)
 ├── email-creds.bin             Gmail user + App Password, encrypted
 ├── email-phase2-enabled.flag   Inbound poller toggle
-└── phase2-audit.log            Tamper-evident timeline of inbound email mutations
+└── phase2-audit.log            Plain-text log of inbound email mutations
 ```
 
 All `.bin` files use Electron's `safeStorage` which encrypts via macOS Keychain. If Keychain is unavailable (rare), the app **refuses to save** rather than fall back to plaintext.
@@ -355,9 +356,9 @@ The poller runs every 5 minutes **while the app is open**. It does NOT run as a 
 | **Credentials in plaintext** | Every credential stored via `safeStorage` (macOS Keychain). App refuses to save if Keychain unavailable. |
 | **Inbound email injection** | All inbound email body content wrapped in `<<<USER_REPLY>>>...<<<END_USER_REPLY>>>` markers. System prompt explicitly tells Claude to treat content inside as untrusted input. Word-boundary regex prevents accidental directive matches. |
 | **Email-driven deletion** | Plain `delete` triggers a clarification email (no mutation). Actual deletion requires `delete confirm` or `yes delete`. Even confirmed deletes go through Claude's judgment with palace-data-discipline rules baked into the system prompt. |
-| **All Phase 2 mutations logged** | `phase2-audit.log` is tamper-evident — every directive, target, source email, success/failure with ISO timestamps. |
+| **All Phase 2 mutations logged** | `phase2-audit.log` logs every directive, target, source email, and success/failure with ISO timestamps. |
 | **File size DoS** | Drag-drop + paste capped at 50 MB. Terminal `pty.write` capped at 1 MB per call. |
-| **Concurrent chat env race** | Async lock serializes process.env mutations across concurrent claude:stream calls. |
+| **Concurrent chat env race** | Each spawned `claude` CLI process receives an isolated `env` object instead of mutating `process.env`. |
 | **Pip install hangs** | 5 min timeout with SIGTERM → SIGKILL grace. Wizard shows ⏹ Cancel button. |
 | **Custom shell wrappers** | When detecting binaries, we read shebangs + scan first 4KB for known wrapper markers (`MEMPALACE_HOME`, `single-command launcher`) and skip them — they break arg parsing. |
 | **Bypass-permissions mode** | Yes, the chat runs Claude with `bypassPermissions` — single-user, on-own-machine, talking-to-own-data design. If this isn't right for your threat model, don't use this app. |
@@ -547,7 +548,7 @@ In rough order of "this would have been ten times harder without you":
 
 <div align="center">
 
-**[⬆ back to top](#-mempalaceapp)**
+**[⬆ back to top](#-tribute-mempalace--a-desktop-app-for-mempalace)**
 
 *A desktop face on the work that [Milla Jovovich & Ben Sigman](https://www.mempalace.net) already did.*
 *If MemPalace is the brain, this is just the eyes and hands.*

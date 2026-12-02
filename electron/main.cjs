@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, Notification, safeStorage, dialog, shell } 
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const config = require('./config.cjs');
 
@@ -61,14 +62,22 @@ function findBinary(name) {
 }
 
 function isCustomWrapper(binaryPath) {
+  let fd = null;
   try {
-    const buf = fs.readFileSync(binaryPath, 'utf8');
-    if (!buf || buf.length < 2 || !buf.startsWith('#!')) return false;
-    const firstChunk = buf.slice(0, 4096);
+    fd = fs.openSync(binaryPath, 'r');
+    const buf = Buffer.alloc(4096);
+    const bytesRead = fs.readSync(fd, buf, 0, 4096, 0);
+    if (bytesRead < 2) return false;
+    const firstChunk = buf.toString('utf8', 0, bytesRead);
+    if (!firstChunk.startsWith('#!')) return false;
     if (firstChunk.includes('MEMPALACE_HOME') || firstChunk.includes('single-command launcher')) return true;
     return false;
   } catch {
     return false;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -140,6 +149,9 @@ function createWindow() {
       sandbox: false,
     },
   });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
   if (isDev) {
     mainWindow.loadURL('http://localhost:5173');
   } else {
@@ -153,12 +165,14 @@ ipcMain.handle('config:get', async () => config.readConfig());
 ipcMain.handle('config:set', async (_event, partial) => config.updateConfig(partial));
 
 ipcMain.handle('config:choose-folder', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const opts = {
     properties: ['openDirectory', 'createDirectory'],
     defaultPath: config.defaultPalacePath(),
     title: 'Choose your MemPalace folder',
     buttonLabel: 'Use this folder',
-  });
+  };
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
   if (result.canceled || !result.filePaths.length) return null;
   return result.filePaths[0];
 });
@@ -209,6 +223,8 @@ async function findMempalaceBinary() {
 
 // Track active install for cancellation
 let activeInstallProc = null;
+let installAborted = false;
+let installInProgress = false;
 
 async function runWithTimeout(child, ms, label) {
   return new Promise((resolve) => {
@@ -233,10 +249,15 @@ ipcMain.handle('config:install-mempalace', async (_event, palacePath) => {
   if (!palacePath) return { ok: false, error: 'No path provided' };
   fs.mkdirSync(palacePath, { recursive: true });
 
+  installAborted = false;
+  installInProgress = true;
+
   const log = [];
   const sendProgress = (line) => {
     log.push(line);
-    mainWindow?.webContents.send('setup:progress', line);
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send('setup:progress', line);
+    }
   };
 
   // Step 1: install mempalace. Try in this order:
@@ -245,6 +266,7 @@ ipcMain.handle('config:install-mempalace', async (_event, palacePath) => {
   //   3. pip3 install --user (legacy, only works on non-PEP-668 systems)
 
   async function tryInstallCmd(cmd, args, label) {
+    if (installAborted) return { code: null, aborted: true, timedOut: false, label };
     sendProgress(`\n▸ ${cmd} ${args.join(' ')}\n`);
     const proc = spawn(cmd, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -255,98 +277,125 @@ ipcMain.handle('config:install-mempalace', async (_event, palacePath) => {
     proc.stderr.on('data', (d) => sendProgress(d.toString()));
     const result = await runWithTimeout(proc, PIP_INSTALL_TIMEOUT_MS, label);
     activeInstallProc = null;
-    return result;
+    return { ...result, aborted: installAborted };
   }
 
-  // Attempt 1: pipx (only if available)
-  let installSucceeded = false;
-  if (findBinary('pipx')) {
-    const pipxResult = await tryInstallCmd('pipx', ['install', 'mempalace'], 'pipx install');
-    if (!pipxResult.error && !pipxResult.timedOut && pipxResult.code === 0) {
-      installSucceeded = true;
-      sendProgress(`\n✓ pipx install done\n`);
-    } else if (pipxResult.timedOut) {
-      return { ok: false, error: `pipx install timed out after ${PIP_INSTALL_TIMEOUT_MS / 1000} sec`, log: log.join('') };
-    } else {
-      sendProgress(`\n⚠️ pipx install failed — falling back to pip3\n`);
-    }
-  } else {
-    sendProgress(`\n(pipx not found — skipping; trying pip3)\n`);
-  }
-
-  // Attempt 2: pip3 with --break-system-packages
-  if (!installSucceeded) {
-    const pipResult = await tryInstallCmd('pip3', ['install', '--user', '--break-system-packages', 'mempalace'], 'pip3 install');
-    if (pipResult.error) {
-      return { ok: false, error: `pip3 not in PATH: ${pipResult.error}\n\nFix: install Python 3 from python.org OR \`brew install pipx\`.`, log: log.join('') };
-    }
-    if (pipResult.timedOut) {
-      return { ok: false, error: `pip install timed out after ${PIP_INSTALL_TIMEOUT_MS / 1000} sec — check network`, log: log.join('') };
-    }
-    if (pipResult.code === 0) {
-      installSucceeded = true;
-      sendProgress(`\n✓ pip3 install done\n`);
-    } else {
-      // Final attempt: legacy pip3 install --user (in case --break-system-packages flag isn't recognized)
-      const legacyResult = await tryInstallCmd('pip3', ['install', '--user', 'mempalace'], 'pip3 install (legacy)');
-      if (!legacyResult.error && !legacyResult.timedOut && legacyResult.code === 0) {
+  try {
+    // Attempt 1: pipx (only if available)
+    let installSucceeded = false;
+    if (findBinary('pipx')) {
+      const pipxResult = await tryInstallCmd('pipx', ['install', 'mempalace'], 'pipx install');
+      if (pipxResult.aborted || installAborted) {
+        return { ok: false, aborted: true, error: 'Install cancelled', log: log.join('') };
+      }
+      if (!pipxResult.error && !pipxResult.timedOut && pipxResult.code === 0) {
         installSucceeded = true;
-        sendProgress(`\n✓ pip3 install done (legacy mode)\n`);
+        sendProgress(`\n✓ pipx install done\n`);
+      } else if (pipxResult.timedOut) {
+        return { ok: false, error: `pipx install timed out after ${PIP_INSTALL_TIMEOUT_MS / 1000} sec`, log: log.join('') };
       } else {
-        return {
-          ok: false,
-          error: `Install failed. Tried pipx (not found), pip3 with --break-system-packages (exit ${pipResult.code}), and legacy pip3 (exit ${legacyResult.code}).\n\nManual fix: open Terminal and run one of:\n  • brew install pipx && pipx install mempalace\n  • pip3 install --user --break-system-packages mempalace`,
-          log: log.join(''),
-        };
+        sendProgress(`\n⚠️ pipx install failed — falling back to pip3\n`);
+      }
+    } else {
+      sendProgress(`\n(pipx not found — skipping; trying pip3)\n`);
+    }
+
+    if (installAborted) {
+      return { ok: false, aborted: true, error: 'Install cancelled', log: log.join('') };
+    }
+
+    // Attempt 2: pip3 with --break-system-packages
+    if (!installSucceeded) {
+      const pipResult = await tryInstallCmd('pip3', ['install', '--user', '--break-system-packages', 'mempalace'], 'pip3 install');
+      if (pipResult.aborted || installAborted) {
+        return { ok: false, aborted: true, error: 'Install cancelled', log: log.join('') };
+      }
+      if (pipResult.error) {
+        return { ok: false, error: `pip3 not in PATH: ${pipResult.error}\n\nFix: install Python 3 from python.org OR \`brew install pipx\`.`, log: log.join('') };
+      }
+      if (pipResult.timedOut) {
+        return { ok: false, error: `pip install timed out after ${PIP_INSTALL_TIMEOUT_MS / 1000} sec — check network`, log: log.join('') };
+      }
+      if (pipResult.code === 0) {
+        installSucceeded = true;
+        sendProgress(`\n✓ pip3 install done\n`);
+      } else {
+        // Final attempt: legacy pip3 install --user (in case --break-system-packages flag isn't recognized)
+        const legacyResult = await tryInstallCmd('pip3', ['install', '--user', 'mempalace'], 'pip3 install (legacy)');
+        if (legacyResult.aborted || installAborted) {
+          return { ok: false, aborted: true, error: 'Install cancelled', log: log.join('') };
+        }
+        if (!legacyResult.error && !legacyResult.timedOut && legacyResult.code === 0) {
+          installSucceeded = true;
+          sendProgress(`\n✓ pip3 install done (legacy mode)\n`);
+        } else {
+          return {
+            ok: false,
+            error: `Install failed. Tried pipx (not found), pip3 with --break-system-packages (exit ${pipResult.code}), and legacy pip3 (exit ${legacyResult.code}).\n\nManual fix: open Terminal and run one of:\n  • brew install pipx && pipx install mempalace\n  • pip3 install --user --break-system-packages mempalace`,
+            log: log.join(''),
+          };
+        }
       }
     }
-  }
-  if (!installSucceeded) {
-    return { ok: false, error: 'Install did not complete', log: log.join('') };
-  }
+    if (!installSucceeded) {
+      return { ok: false, error: 'Install did not complete', log: log.join('') };
+    }
 
-  // Step 2: find binary
-  const mpBin = await findMempalaceBinary();
-  if (!mpBin) {
-    return {
-      ok: false,
-      error: `mempalace binary not found after install. Add ~/Library/Python/<version>/bin to PATH and restart.`,
-      log: log.join(''),
-    };
-  }
-  sendProgress(`▸ ${mpBin} init ${palacePath} --yes\n`);
+    // Step 2: find binary
+    const mpBin = await findMempalaceBinary();
+    if (installAborted) {
+      return { ok: false, aborted: true, error: 'Install cancelled', log: log.join('') };
+    }
+    if (!mpBin) {
+      return {
+        ok: false,
+        error: `mempalace binary not found after install. Add ~/Library/Python/<version>/bin to PATH and restart.`,
+        log: log.join(''),
+      };
+    }
+    sendProgress(`▸ ${mpBin} init ${palacePath} --yes\n`);
 
-  // Step 3: mempalace init
-  const init = spawn(mpBin, ['init', palacePath, '--yes'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: envWithEnrichedPath(),
-  });
-  activeInstallProc = init;
-  init.stdout.on('data', (d) => sendProgress(d.toString()));
-  init.stderr.on('data', (d) => sendProgress(d.toString()));
+    // Step 3: mempalace init
+    const init = spawn(mpBin, ['init', palacePath, '--yes'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: envWithEnrichedPath(),
+    });
+    activeInstallProc = init;
+    init.stdout.on('data', (d) => sendProgress(d.toString()));
+    init.stderr.on('data', (d) => sendProgress(d.toString()));
 
-  const initResult = await runWithTimeout(init, MEMPALACE_INIT_TIMEOUT_MS, 'mempalace init');
-  activeInstallProc = null;
+    const initResult = await runWithTimeout(init, MEMPALACE_INIT_TIMEOUT_MS, 'mempalace init');
+    activeInstallProc = null;
 
-  if (initResult.error) {
-    return { ok: false, error: `mempalace init spawn failed: ${initResult.error}`, log: log.join('') };
-  }
-  if (initResult.timedOut) {
-    return { ok: false, error: `mempalace init timed out after ${MEMPALACE_INIT_TIMEOUT_MS / 1000} sec`, log: log.join('') };
-  }
-  if (initResult.code !== 0) {
-    return { ok: false, error: `mempalace init exited ${initResult.code}`, log: log.join('') };
-  }
+    if (installAborted) {
+      return { ok: false, aborted: true, error: 'Install cancelled', log: log.join('') };
+    }
+    if (initResult.error) {
+      return { ok: false, error: `mempalace init spawn failed: ${initResult.error}`, log: log.join('') };
+    }
+    if (initResult.timedOut) {
+      return { ok: false, error: `mempalace init timed out after ${MEMPALACE_INIT_TIMEOUT_MS / 1000} sec`, log: log.join('') };
+    }
+    if (initResult.code !== 0) {
+      return { ok: false, error: `mempalace init exited ${initResult.code}`, log: log.join('') };
+    }
 
-  config.updateConfig({ palacePath, setupComplete: true });
-  sendProgress(`\n✓ mempalace init done — palace ready at ${palacePath}\n`);
-  return { ok: true, log: log.join(''), mempalaceBin: mpBin };
+    config.updateConfig({ palacePath, setupComplete: true });
+    sendProgress(`\n✓ mempalace init done — palace ready at ${palacePath}\n`);
+    return { ok: true, log: log.join(''), mempalaceBin: mpBin };
+  } finally {
+    installInProgress = false;
+    activeInstallProc = null;
+  }
 });
 
 ipcMain.handle('config:abort-install', async () => {
-  if (activeInstallProc) {
-    try { activeInstallProc.kill('SIGTERM'); } catch {}
-    activeInstallProc = null;
+  if (activeInstallProc || installInProgress) {
+    installAborted = true;
+    if (activeInstallProc) {
+      try { activeInstallProc.kill('SIGTERM'); } catch {}
+      activeInstallProc = null;
+    }
     return { ok: true, aborted: true };
   }
   return { ok: false, error: 'no active install' };
@@ -363,6 +412,7 @@ ipcMain.handle('config:reset-all', async () => {
   const filesToRemove = [
     'config.json', 'api-keys.bin', 'email-creds.bin',
     'email-phase2-enabled.flag', 'phase2-audit.log',
+    'email-phase2-token', 'phase2-sent-ids.json',
   ];
   const removed = [];
   for (const f of filesToRemove) {
@@ -376,12 +426,15 @@ ipcMain.handle('config:reset-all', async () => {
       console.error(`[reset] failed to remove ${f}:`, err);
     }
   }
+  sentMessageIds.clear();
+  skippedNonPanelUids.clear();
+  cachedPhase2Token = null;
   stopPolling();
   return { ok: true, removed, userData };
 });
 
 ipcMain.handle('app:reload', async () => {
-  if (mainWindow) mainWindow.reload();
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
 });
 
 /* ================== Claude CLI detection ================== */
@@ -409,7 +462,13 @@ ipcMain.handle('claude:cli-status', async () => {
 /* ================== API keys ================== */
 
 ipcMain.handle('apikeys:get', async () => config.readApiKeys());
-ipcMain.handle('apikeys:set', async (_event, keys) => config.writeApiKeys(keys || {}));
+ipcMain.handle('apikeys:set', async (_event, keys) => {
+  try {
+    return config.writeApiKeys(keys || {});
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
 
 /* ================== M1 fallback (CLI shell-out) — now uses palace cwd ================== */
 ipcMain.handle('claude:send', async (_event, message) => {
@@ -447,6 +506,33 @@ ipcMain.handle('claude:send', async (_event, message) => {
  */
 const activeProcesses = new Map();
 
+function safeSend(sender, channel, ...args) {
+  if (!sender || (typeof sender.isDestroyed === 'function' && sender.isDestroyed())) return;
+  try {
+    sender.send(channel, ...args);
+  } catch (err) {
+    console.error(`[safeSend:${channel}]`, err);
+  }
+}
+
+function claudeCliEnv() {
+  const apiKeys = config.readApiKeys();
+  const envExtra = {};
+  if (apiKeys.anthropic) envExtra.ANTHROPIC_API_KEY = apiKeys.anthropic;
+  if (apiKeys.openai) envExtra.OPENAI_API_KEY = apiKeys.openai;
+  if (apiKeys.google) envExtra.GOOGLE_API_KEY = apiKeys.google;
+  return envWithEnrichedPath(envExtra);
+}
+
+function claudeCliArgs(extraArgs = []) {
+  return [
+    '--print',
+    ...extraArgs,
+    '--permission-mode', 'bypassPermissions',
+    '--append-system-prompt', SYSTEM_PROMPT_APPEND,
+  ];
+}
+
 ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles) => {
   const sender = event.sender;
   lastTurnStartTime = Date.now();
@@ -459,36 +545,26 @@ ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles
 
   const palaceCwd = getPalaceCwd();
   if (!fs.existsSync(palaceCwd) || !fs.statSync(palaceCwd).isDirectory()) {
-    sender.send('claude:error', streamId, `Palace path is not a directory: ${palaceCwd}\n\nOpen Settings (⚙️) and choose a valid folder.`);
+    safeSend(sender, 'claude:error', streamId, `Palace path is not a directory: ${palaceCwd}\n\nOpen Settings (⚙️) and choose a valid folder.`);
     maybeNotify('error');
     return;
   }
 
   const claudeBin = getClaudeBinPath();
   if (!claudeBin || claudeBin === 'claude' && !findBinary('claude')) {
-    sender.send('claude:error', streamId, 'Claude CLI not found. Install via:\n  brew install claude\n  OR\n  npm install -g @anthropic-ai/claude-code\n\nThen run `claude login` in the terminal drawer (Cmd+`).');
+    safeSend(sender, 'claude:error', streamId, 'Claude CLI not found. Install via:\n  brew install claude\n  OR\n  npm install -g @anthropic-ai/claude-code\n\nThen run `claude login` in the terminal drawer (Cmd+`).');
     maybeNotify('error');
     return;
   }
 
-  // Build env: enriched PATH + saved API keys (so CLI can use either OAuth or key)
-  const apiKeys = config.readApiKeys();
-  const envExtra = {};
-  if (apiKeys.anthropic) envExtra.ANTHROPIC_API_KEY = apiKeys.anthropic;
-  if (apiKeys.openai) envExtra.OPENAI_API_KEY = apiKeys.openai;
-  if (apiKeys.google) envExtra.GOOGLE_API_KEY = apiKeys.google;
-
   // Spawn signed CLI with stream-json output + permissive permissions
-  const proc = spawn(claudeBin, [
-    '--print',
+  const proc = spawn(claudeBin, claudeCliArgs([
     '--output-format', 'stream-json',
     '--include-partial-messages',
     '--verbose',
-    '--permission-mode', 'bypassPermissions',
-    '--append-system-prompt', SYSTEM_PROMPT_APPEND,
-  ], {
+  ]), {
     cwd: palaceCwd,
-    env: envWithEnrichedPath(envExtra),
+    env: claudeCliEnv(),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -512,7 +588,7 @@ ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles
         if (msg.type === 'stream_event' && msg.event) {
           const ev = msg.event;
           if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
-            sender.send('claude:message', streamId, {
+            safeSend(sender, 'claude:message', streamId, {
               type: 'partial_assistant',
               message: { content: [{ type: 'text', text: ev.delta.text || '' }] },
             });
@@ -521,7 +597,7 @@ ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles
           // Other stream_event types — skip in renderer (handled by `assistant` type)
           continue;
         }
-        sender.send('claude:message', streamId, msg);
+        safeSend(sender, 'claude:message', streamId, msg);
       } catch (err) {
         // not valid JSON — treat as plain progress text
         if (line.length < 500) {
@@ -536,7 +612,7 @@ ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles
   });
 
   proc.on('error', (err) => {
-    sender.send('claude:error', streamId, `CLI spawn failed: ${err.message}`);
+    safeSend(sender, 'claude:error', streamId, `CLI spawn failed: ${err.message}`);
     activeProcesses.delete(streamId);
     maybeNotify('error');
   });
@@ -544,7 +620,7 @@ ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles
   proc.on('close', (code) => {
     activeProcesses.delete(streamId);
     if (code === 0) {
-      sender.send('claude:done', streamId);
+      safeSend(sender, 'claude:done', streamId);
       maybeNotify('done');
     } else {
       const errMsg = stderrBuf.trim() || `claude CLI exited with code ${code}`;
@@ -552,7 +628,7 @@ ipcMain.handle('claude:stream', async (event, streamId, message, openPanelTitles
       if (/api[_-]?key|authentication|unauthorized|401|403|not (authenticated|logged[\s-]?in)/i.test(errMsg)) {
         userMsg = `Authentication failed. Either:\n  1. Open Settings (⚙️) → Claude Authentication → Login with Claude (subscription), or\n  2. Paste an Anthropic API key under "API key (separate billing)".\n\nOriginal error: ${errMsg}`;
       }
-      sender.send('claude:error', streamId, userMsg);
+      safeSend(sender, 'claude:error', streamId, userMsg);
       maybeNotify('error');
     }
   });
@@ -576,7 +652,7 @@ ipcMain.handle('claude:cancel', async (_event, streamId) => {
 
 /* ================== Notifications ================== */
 function maybeNotify(kind) {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   const elapsed = Date.now() - lastTurnStartTime;
   if (mainWindow.isFocused()) return;
   if (elapsed < 8000) return;
@@ -665,10 +741,10 @@ ipcMain.handle('terminal:create', async (event, termId, cols, rows) => {
     });
     terminals.set(termId, pty);
     pty.onData((data) => {
-      try { event.sender.send('terminal:data', termId, data); } catch {}
+      safeSend(event.sender, 'terminal:data', termId, data);
     });
     pty.onExit(({ exitCode, signal }) => {
-      try { event.sender.send('terminal:exit', termId, { exitCode, signal }); } catch {}
+      safeSend(event.sender, 'terminal:exit', termId, { exitCode, signal });
       terminals.delete(termId);
     });
     return { ok: true, pid: pty.pid };
@@ -735,8 +811,14 @@ ipcMain.handle('email:save-creds', async (_event, { user, password }) => {
 });
 
 ipcMain.handle('email:clear-creds', async () => {
-  try { if (fs.existsSync(EMAIL_CREDS_FILE())) fs.unlinkSync(EMAIL_CREDS_FILE()); return { ok: true }; }
-  catch (err) { return { ok: false, error: String(err?.message || err) }; }
+  try {
+    if (fs.existsSync(EMAIL_CREDS_FILE())) fs.unlinkSync(EMAIL_CREDS_FILE());
+    if (fs.existsSync(PHASE2_FLAG_FILE())) fs.unlinkSync(PHASE2_FLAG_FILE());
+    stopPolling();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
 });
 
 ipcMain.handle('email:send', async (_event, { to, subject, body, isMarkdown, panelKey }) => {
@@ -748,21 +830,33 @@ ipcMain.handle('email:send', async (_event, { to, subject, body, isMarkdown, pan
       service: 'gmail',
       auth: { user: creds.user, pass: creds.password },
     });
+    const normalizedKey = panelKey
+      ? (String(panelKey).trim().toLowerCase().replace(/[^\w\s-]+/g, '').replace(/\s+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'panel')
+      : null;
+    const recipient = to || creds.user;
+    const allowedSenders = getAllowedSenders(creds);
+    const recipientIsAllowed = isAllowedSender([normalizeEmailAddress(recipient)], allowedSenders);
+
     let finalSubject = subject || '(MemPalace)';
-    if (panelKey && !finalSubject.includes('[mempalace')) {
-      finalSubject = `[mempalace panel:${panelKey}] ${finalSubject}`;
+    if (normalizedKey && !finalSubject.includes('[mempalace')) {
+      finalSubject = `[mempalace panel:${normalizedKey}] ${finalSubject}`;
     }
     let finalBody = body || '';
-    if (panelKey) {
-      finalBody += `\n\n---\nReply with: done | refresh | snooze 2d | delete confirm  (first line, no quotes)\n`;
+    const headers = { 'X-MemPalace-Outbound': '1' };
+    if (normalizedKey && recipientIsAllowed) {
+      const token = getOrCreatePhase2Token();
+      headers['X-MemPalace-Token'] = token;
+      finalBody += `\n\n---\nReply with: done | refresh | snooze 2d | delete confirm  (first line, no quotes)\n[mempalace-token:${token}]\n`;
     }
     const info = await transporter.sendMail({
       from: `"MemPalace" <${creds.user}>`,
-      to: to || creds.user,
+      to: recipient,
       subject: finalSubject,
       text: finalBody,
       html: isMarkdown ? simpleMarkdownToHtml(finalBody) : undefined,
+      headers,
     });
+    if (info?.messageId) recordSentMessageId(info.messageId);
     return { ok: true, messageId: info.messageId };
   } catch (err) {
     console.error('[email:send]', err);
@@ -779,8 +873,138 @@ function simpleMarkdownToHtml(md) {
 /* ================== Email Phase 2 (inbound IMAP poller) ================== */
 const PHASE2_FLAG_FILE = () => path.join(app.getPath('userData'), 'email-phase2-enabled.flag');
 const AUDIT_LOG_FILE = () => path.join(app.getPath('userData'), 'phase2-audit.log');
+const PHASE2_TOKEN_FILE = () => path.join(app.getPath('userData'), 'email-phase2-token');
+const PHASE2_SENT_IDS_FILE = () => path.join(app.getPath('userData'), 'phase2-sent-ids.json');
+const MAX_SENT_IDS = 500;
 let pollIntervalHandle = null;
 let pollInProgress = false;
+let cachedPhase2Token = null;
+const sentMessageIds = new Set();
+let sentMessageIdsLoaded = false;
+const skippedNonPanelUids = new Set();
+
+function normalizeEmailAddress(addr) {
+  return String(addr || '').trim().toLowerCase();
+}
+
+function normalizeMessageId(id) {
+  return String(id || '').trim().toLowerCase();
+}
+
+function getOrCreatePhase2Token() {
+  if (cachedPhase2Token) return cachedPhase2Token;
+  const f = PHASE2_TOKEN_FILE();
+  try {
+    if (fs.existsSync(f)) {
+      const existing = fs.readFileSync(f, 'utf8').trim();
+      if (existing) {
+        cachedPhase2Token = existing;
+        return cachedPhase2Token;
+      }
+    }
+  } catch (err) { console.error('[phase2:token:read]', err); }
+  const token = crypto.randomBytes(16).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, token, { encoding: 'utf8', mode: 0o600 });
+  } catch (err) { console.error('[phase2:token:write]', err); }
+  cachedPhase2Token = token;
+  return token;
+}
+
+function ensureSentMessageIdsLoaded() {
+  if (sentMessageIdsLoaded) return;
+  sentMessageIdsLoaded = true;
+  const f = PHASE2_SENT_IDS_FILE();
+  try {
+    if (!fs.existsSync(f)) return;
+    const arr = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (Array.isArray(arr)) {
+      for (const id of arr) {
+        const norm = normalizeMessageId(id);
+        if (norm) sentMessageIds.add(norm);
+      }
+    }
+  } catch (err) { console.error('[phase2:sent-ids:read]', err); }
+}
+
+function recordSentMessageId(messageId) {
+  const norm = normalizeMessageId(messageId);
+  if (!norm) return;
+  ensureSentMessageIdsLoaded();
+  sentMessageIds.add(norm);
+  while (sentMessageIds.size > MAX_SENT_IDS) {
+    const oldest = sentMessageIds.values().next().value;
+    sentMessageIds.delete(oldest);
+  }
+  try {
+    const f = PHASE2_SENT_IDS_FILE();
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, JSON.stringify([...sentMessageIds]), 'utf8');
+  } catch (err) { console.error('[phase2:sent-ids:write]', err); }
+}
+
+function extractSenderAddresses(msg, parsed) {
+  const fromList = msg?.envelope?.from?.length
+    ? msg.envelope.from
+    : (parsed?.from?.value || []);
+  return fromList
+    .map((entry) => normalizeEmailAddress(entry?.address))
+    .filter(Boolean);
+}
+
+function getAllowedSenders(creds) {
+  const allowed = new Set();
+  if (creds?.user) allowed.add(normalizeEmailAddress(creds.user));
+  const cfg = config.readConfig();
+  if (Array.isArray(cfg.emailAllowedSenders)) {
+    for (const addr of cfg.emailAllowedSenders) {
+      const norm = normalizeEmailAddress(addr);
+      if (norm) allowed.add(norm);
+    }
+  }
+  return allowed;
+}
+
+function isAllowedSender(senderAddresses, allowedSenders) {
+  if (!senderAddresses.length || !allowedSenders.size) return false;
+  return senderAddresses.every((addr) => allowedSenders.has(addr));
+}
+
+function getHeaderString(headers, name) {
+  if (!headers) return '';
+  const val = typeof headers.get === 'function' ? headers.get(name) : headers[name];
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) return val.map((v) => String(v)).join(' ');
+  if (typeof val === 'object' && val.text) return String(val.text);
+  return String(val);
+}
+
+function hasAuthFailure(parsed) {
+  const authRes = getHeaderString(parsed?.headers, 'authentication-results').toLowerCase();
+  if (!authRes) return false;
+  return /\b(?:spf|dkim|dmarc)=fail\b/.test(authRes);
+}
+
+function hasValidReplyOrToken(parsed, token) {
+  const headerToken = getHeaderString(parsed?.headers, 'x-mempalace-token').trim();
+  if (token && headerToken && headerToken === token) return true;
+
+  const bodyText = String(parsed?.text || '');
+  if (token && bodyText.includes(`[mempalace-token:${token}]`)) return true;
+
+  const refs = [];
+  const inReplyTo = getHeaderString(parsed?.headers, 'in-reply-to');
+  if (inReplyTo) refs.push(inReplyTo);
+  const references = getHeaderString(parsed?.headers, 'references');
+  if (references) refs.push(...references.split(/\s+/));
+  for (const ref of refs) {
+    const norm = normalizeMessageId(ref);
+    if (norm && sentMessageIds.has(norm)) return true;
+  }
+  return false;
+}
 
 function appendAuditLog(line) {
   try {
@@ -824,6 +1048,9 @@ async function pollInbox() {
   pollInProgress = true;
   const creds = loadCredsEncrypted();
   if (!creds) { pollInProgress = false; return { ok: false, error: 'no creds' }; }
+  ensureSentMessageIdsLoaded();
+  const allowedSenders = getAllowedSenders(creds);
+  const phase2Token = getOrCreatePhase2Token();
   let processed = 0, errors = [], client = null;
   try {
     const { ImapFlow } = require('imapflow');
@@ -838,20 +1065,55 @@ async function pollInbox() {
       const since = new Date(Date.now() - 7 * 86400_000);
       const uids = await client.search({ seen: false, since, header: { subject: '[mempalace' } }, { uid: true });
       for (const uid of (uids || [])) {
+        if (skippedNonPanelUids.has(uid)) continue;
         try {
           const msg = await client.fetchOne(uid, { source: true, envelope: true }, { uid: true });
           if (!msg) continue;
           const subject = (msg.envelope && msg.envelope.subject) || '';
-          const m = subject.match(/\[mempalace\s+(?:panel|task):([a-zA-Z0-9_-]+)\]/i);
-          if (!m) continue;
-          const targetKey = m[1];
           const parsed = await simpleParser(msg.source);
+
+          const isOutboundMarker = Boolean(getHeaderString(parsed?.headers, 'x-mempalace-outbound'));
+          const msgIdNorm = normalizeMessageId(parsed?.messageId || msg.envelope?.messageId);
+          if (isOutboundMarker || (msgIdNorm && sentMessageIds.has(msgIdNorm))) {
+            await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+            continue;
+          }
+
+          if (/\[mempalace\s+(?:ack|clarify):/i.test(subject)) {
+            await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+            continue;
+          }
+
+          const m = subject.match(/\[mempalace\s+(?:panel|task):([a-zA-Z0-9_-]+)\]/i);
+          if (!m) {
+            skippedNonPanelUids.add(uid);
+            continue;
+          }
+          const targetKey = m[1];
+
+          const senderAddresses = extractSenderAddresses(msg, parsed);
+          if (!isAllowedSender(senderAddresses, allowedSenders)) {
+            appendAuditLog(`rejected-untrusted-sender target=${targetKey} from=${senderAddresses.join(',') || '?'}`);
+            await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+            continue;
+          }
+          if (hasAuthFailure(parsed)) {
+            appendAuditLog(`rejected-auth-fail target=${targetKey} from=${senderAddresses.join(',')}`);
+            await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+            continue;
+          }
+          if (!hasValidReplyOrToken(parsed, phase2Token)) {
+            appendAuditLog(`rejected-unauthenticated-reply target=${targetKey} from=${senderAddresses.join(',')}`);
+            await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+            continue;
+          }
+
           const directive = parseEmailDirective((parsed.text || '').trim());
           if (!directive) {
             await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
             continue;
           }
-          appendAuditLog(`directive=${directive.type} target=${targetKey} from=${msg.envelope?.from?.[0]?.address || '?'}`);
+          appendAuditLog(`directive=${directive.type} target=${targetKey} from=${senderAddresses[0] || '?'}`);
           await processEmailDirective(targetKey, directive, creds.user);
           await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
           processed++;
@@ -922,22 +1184,31 @@ async function processEmailDirective(targetKey, directive, userEmail) {
 
 function runClaudeCli(prompt) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(getClaudeBinPath(), ['--print'], {
+    const proc = spawn(getClaudeBinPath(), claudeCliArgs(), {
       cwd: getPalaceCwd(),
-      env: envWithEnrichedPath(),
+      env: claudeCliEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let out = '', err = '';
+    const timer = setTimeout(() => { try { proc.kill('SIGTERM'); } catch {} }, CLAUDE_CLI_TIMEOUT_MS);
     proc.stdout.on('data', (d) => { out += d.toString(); });
     proc.stderr.on('data', (d) => { err += d.toString(); });
-    proc.on('error', (e) => reject(e));
+    proc.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
     proc.on('close', (code) => {
+      clearTimeout(timer);
       if (code === 0) resolve(out.trim());
       else reject(new Error(err.trim() || `claude exited ${code}`));
     });
-    proc.stdin.write(prompt);
-    proc.stdin.end();
-    setTimeout(() => { try { proc.kill('SIGTERM'); } catch {} }, CLAUDE_CLI_TIMEOUT_MS);
+    try {
+      proc.stdin.write(prompt);
+      proc.stdin.end();
+    } catch (writeErr) {
+      clearTimeout(timer);
+      reject(writeErr);
+    }
   });
 }
 
@@ -956,8 +1227,13 @@ async function sendInboundAck(userEmail, targetKey, directive, success, result) 
       ? `${status} Processed.\n\nDirective: ${directive.type}\nTarget: ${targetKey}\nReceived line: "${directive.firstLine}"\n\n--- Claude response ---\n${result.slice(0, 2000)}\n\n— MemPalace`
       : `${status} Failed.\n\nDirective: ${directive.type}\nTarget: ${targetKey}\nError: ${result.slice(0, 1500)}\n\n— MemPalace`;
     const info = await transporter.sendMail({
-      from: `"MemPalace" <${creds.user}>`, to: userEmail, subject, text: body,
+      from: `"MemPalace" <${creds.user}>`,
+      to: userEmail,
+      subject,
+      text: body,
+      headers: { 'X-MemPalace-Outbound': '1' },
     });
+    if (info?.messageId) recordSentMessageId(info.messageId);
     appendAuditLog(`ack-sent target=${targetKey} messageId=${info.messageId}`);
   } catch (err) {
     appendAuditLog(`ack-FAILED target=${targetKey} error=${String(err?.message || err)}`);
@@ -976,9 +1252,14 @@ async function sendInboundClarification(userEmail, targetKey, directive) {
     });
     const subject = `[mempalace clarify:${targetKey}] ⚠️ Confirm delete?`;
     const body = `⚠️ You replied "${directive.firstLine}" to a panel email.\n\nTo prevent accidental data loss, deletion via email REQUIRES explicit confirmation. Reply with one of:\n\n  - delete confirm\n  - yes delete\n\nOR reply with "done" / "complete" if you meant to mark the task complete (preserves history — recommended).\n\nNo action was taken on the panel "${targetKey}".\n\n— MemPalace`;
-    await transporter.sendMail({
-      from: `"MemPalace" <${creds.user}>`, to: userEmail, subject, text: body,
+    const info = await transporter.sendMail({
+      from: `"MemPalace" <${creds.user}>`,
+      to: userEmail,
+      subject,
+      text: body,
+      headers: { 'X-MemPalace-Outbound': '1' },
     });
+    if (info?.messageId) recordSentMessageId(info.messageId);
     appendAuditLog(`clarification-sent target=${targetKey}`);
   } catch (err) { console.error('[clarify]', err); }
 }
@@ -1003,3 +1284,30 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
+
+module.exports = {
+  isCustomWrapper,
+  safeFilename,
+  checkSizeLimit,
+  claudeCliEnv,
+  claudeCliArgs,
+  runClaudeCli,
+  parseEmailDirective,
+  processEmailDirective,
+  pollInbox,
+  maybeNotify,
+  startPolling,
+  stopPolling,
+  getOrCreatePhase2Token,
+  setMainWindowForTest: (w) => { mainWindow = w; },
+  getMainWindowForTest: () => mainWindow,
+  getPollingActiveForTest: () => Boolean(pollIntervalHandle),
+  resetPhase2StateForTest: () => {
+    sentMessageIds.clear();
+    sentMessageIdsLoaded = false;
+    skippedNonPanelUids.clear();
+    cachedPhase2Token = null;
+    pollInProgress = false;
+    stopPolling();
+  },
+};

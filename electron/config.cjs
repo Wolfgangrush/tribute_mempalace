@@ -58,7 +58,7 @@ function readApiKeys() {
   try {
     const buf = fs.readFileSync(API_KEYS_PATH);
     if (!safeStorage.isEncryptionAvailable()) {
-      return JSON.parse(buf.toString('utf8'));
+      return {};
     }
     return JSON.parse(safeStorage.decryptString(buf));
   } catch (err) {
@@ -68,18 +68,20 @@ function readApiKeys() {
 }
 
 function writeApiKeys(keys) {
-  if (!API_KEYS_PATH) return false;
+  if (!API_KEYS_PATH) return { ok: false, error: 'Config not initialized.' };
+  if (!safeStorage.isEncryptionAvailable()) {
+    return {
+      ok: false,
+      error: 'macOS Keychain encryption unavailable. Refusing to save API keys in plaintext. Restart your Mac and try again, or check Keychain Access.',
+    };
+  }
   try {
-    if (!safeStorage.isEncryptionAvailable()) {
-      fs.writeFileSync(API_KEYS_PATH, JSON.stringify(keys), 'utf8');
-    } else {
-      const buf = safeStorage.encryptString(JSON.stringify(keys));
-      fs.writeFileSync(API_KEYS_PATH, buf);
-    }
-    return true;
+    const buf = safeStorage.encryptString(JSON.stringify(keys));
+    fs.writeFileSync(API_KEYS_PATH, buf);
+    return { ok: true };
   } catch (err) {
     console.error('[apiKeys:write]', err);
-    return false;
+    return { ok: false, error: String(err?.message || err) };
   }
 }
 

@@ -15,6 +15,7 @@ export default function AppSettings({ onClose, onOpenTerminal, onSendToTerminal 
   const [keys, setKeys] = useState({});
   const [showValues, setShowValues] = useState({});
   const [savedAt, setSavedAt] = useState(null);
+  const [saveError, setSaveError] = useState('');
   const [claudeCli, setClaudeCli] = useState({ installed: false, loggedIn: false, path: null });
   const [showInstallHelp, setShowInstallHelp] = useState(false);
 
@@ -32,11 +33,9 @@ export default function AppSettings({ onClose, onOpenTerminal, onSendToTerminal 
       setShowInstallHelp(true);
       return;
     }
-    // Open terminal and inject `claude login` command
+    // Open terminal and queue `claude login` command until PTY is ready
     if (onOpenTerminal) onOpenTerminal();
-    setTimeout(() => {
-      if (onSendToTerminal) onSendToTerminal('claude login\n');
-    }, 400);
+    if (onSendToTerminal) onSendToTerminal('claude login\n');
     onClose();
   }
 
@@ -90,7 +89,12 @@ export default function AppSettings({ onClose, onOpenTerminal, onSendToTerminal 
   }
 
   async function saveKeys() {
-    await window.mempalace.apiKeys.set(keys);
+    setSaveError('');
+    const res = await window.mempalace.apiKeys.set(keys);
+    if (res && res.ok === false) {
+      setSaveError(res.error || 'Failed to save API keys.');
+      return;
+    }
     setSavedAt(new Date());
     setTimeout(() => setSavedAt(null), 2000);
   }
@@ -217,6 +221,7 @@ brew install claude
 
             <div className="modal-actions" style={{ marginTop: 18 }}>
               <div style={{ flex: 1 }} />
+              {saveError && <span className="modal-status" style={{ color: '#ff9090' }}>{saveError}</span>}
               {savedAt && <span className="settings-saved">✓ saved</span>}
               <button className="modal-btn-primary" onClick={saveKeys}>💾 Save keys</button>
             </div>
